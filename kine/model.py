@@ -101,6 +101,32 @@ def posenc(x: ArrayLike, degs: tuple[int]) -> Array:
         out.append(sins)
     return jnp.concatenate(out, axis=-1)
 
+def gaussian_fourier_features(x: ArrayLike, num: int, sigma: float, seed: int = 0) -> Array:
+    """Implements random Gaussian Fourier features, an isotropic alternative to
+    positional encoding, based on Tancik et al. (2020). Encodes the spatial
+    coordinates (x, y) as
+
+        gamma(v) = [cos(2 pi B v), sin(2 pi B v)],   B_ij ~ N(0, sigma^2)
+
+    B has shape (num, 2) and is not trained. It is drawn from a NumPy
+    generator with a fixed seed, so that it is identical on every call and does
+    not need to be stored in the Flax state. The output does not include x
+    itself (while the posenc function does).
+
+    Args:
+        x: Variable to be encoded.
+        num: Number of frequency vectors (rows of B). The output has
+            2 * num features.
+        sigma: standard deviation of B in cycles per FOV.
+        seed: random seed for Gaussian FF, must be the same throughout training
+            and when reloading a saved trained state.
+    Returns:
+        Encoded variables.
+    """
+    B = sigma * np.random.default_rng(seed).normal(size=(num, 2))
+    xb = 2 * jnp.pi * x[..., -2:] @ jnp.asarray(B.T, dtype=x.dtype)
+    return jnp.concatenate([jnp.cos(xb), jnp.sin(xb)], axis=-1)
+
 class NeuralField(nn.Module):
     """Neural network modeling a total intensity or full polarimetric video.
     
@@ -121,6 +147,11 @@ class NeuralField(nn.Module):
         skipat: Skip connection layer
         scaling_i: Sigmoid scaling for Stokes I ([0, 1] -> [0, scaling_i])
         scaling_ml: Sigmoid scaling for ml ([0, 1] -> [0, scaling_ml])
+
+        gff_num: Number of Gaussian Fourier features (0 to disable)
+        gff_sigma: Standard deviation of the Gaussian Fourier frequencies,
+            in cycles per field of view
+        gff_seed: Seed for drawing the Gaussian Fourier frequencies
     """
 
     posenc_deg: tuple[int] = (0, 0, 0)
@@ -134,6 +165,10 @@ class NeuralField(nn.Module):
     skipat: int = 0
     scaling_i: float = 1.0
     scaling_ml: float = 1.0
+
+    gff_num: int = 0
+    gff_sigma: float = 10.0
+    gff_seed: int = 0
 
     @nn.compact
     def __call__(self, x: ArrayLike, train: bool) -> Array:
@@ -152,8 +187,14 @@ class NeuralField(nn.Module):
             kernel_init=nn.initializers.he_uniform()
         )
         bnorm_layer = partial(nn.BatchNorm, use_running_average=not train)
-        # Positional Encoding
-        x = posenc(x, self.posenc_deg)
+
+        # Positional Encoding, plus optional Gaussian Fourier features of (x, y)
+        enc = posenc(x, self.posenc_deg)
+        if self.gff_num > 0:
+            ff = gaussian_fourier_features(x, self.gff_num, self.gff_sigma, self.gff_seed)
+            enc = jnp.concatenate([enc, ff], axis=-1)
+        x = enc
+
         # Init skip connection
         skip = 0
         # Multi Layer Perceptron
